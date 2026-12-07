@@ -1,0 +1,1093 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# FluxCore sandbox command mocks
+# ------------------------------------------------------------------------------
+# Single dispatcher invoked through symlinks (docker, systemctl, apt-get, ...).
+# It emulates just enough of each tool for the install scripts to run to
+# completion inside the bubblewrap sandbox. All state is kept in
+# $SANDBOX_STATE, which is a host directory bind-mounted into the sandbox.
+# ==============================================================================
+
+set -uo pipefail
+
+CMD="$(basename "$0")"
+STATE="${SANDBOX_STATE:?SANDBOX_STATE is not set}"
+mkdir -p "$STATE"
+printf '%s\t%s\n' "$CMD" "$*" >> "${STATE}/calls.log"
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+line_has() {
+    local file=$1 needle=$2
+    [[ -f "$file" ]] && grep -Fxq -- "$needle" "$file"
+}
+
+add_line() {
+    local file=$1 value=$2
+    mkdir -p "$(dirname "$file")"
+    line_has "$file" "$value" || printf '%s\n' "$value" >> "$file"
+}
+
+del_line() {
+    local file=$1 value=$2
+    [[ -f "$file" ]] || return 0
+    grep -Fxv -- "$value" "$file" > "${file}.tmp" 2>/dev/null || true
+    mv "${file}.tmp" "$file"
+}
+
+# State files
+PACKAGES="${STATE}/packages"
+SERVICES="${STATE}/services"
+CONTAINERS="${STATE}/containers"
+NETWORKS="${STATE}/networks"
+IMAGES="${STATE}/images"
+UFW_STATE="${STATE}/ufw"
+CRON_STATE="${STATE}/crontab"
+
+# container rows: name|running|image
+container_row() {
+    [[ -f "$CONTAINERS" ]] && grep -F -- "$1|" "$CONTAINERS" || true
+}
+
+container_name_exists() {
+    [[ -n "$(container_row "$1")" ]]
+}
+
+container_is_running() {
+    container_row "$1" | grep -q '|true|'
+}
+
+container_set_running() {
+    local name=$1 running=$2 image=${3:-mock/image}
+    local rows
+    rows=$(grep -Fv -- "${name}|" "$CONTAINERS" 2>/dev/null || true)
+    {
+        [[ -n "$rows" ]] && printf '%s\n' "$rows"
+        printf '%s|%s|%s\n' "$name" "$running" "$image"
+    } > "$CONTAINERS"
+}
+
+container_remove() {
+    local name=$1
+    [[ -f "$CONTAINERS" ]] || return 0
+    grep -Fv -- "${name}|" "$CONTAINERS" > "${CONTAINERS}.tmp" 2>/dev/null || true
+    mv "${CONTAINERS}.tmp" "$CONTAINERS"
+}
+
+service_state() {
+    local unit=$1 field=$2
+    [[ -f "$SERVICES" ]] || return 1
+    awk -F'|' -v u="$unit" -v f="$field" '$1==u {print $f; exit}' "$SERVICES"
+}
+
+service_set() {
+    local unit=$1 active=$2 enabled=$3
+    local rows
+    rows=$(awk -F'|' -v u="$unit" '$1!=u' "$SERVICES" 2>/dev/null || true)
+    {
+        [[ -n "$rows" ]] && printf '%s\n' "$rows"
+        printf '%s|%s|%s\n' "$unit" "$active" "$enabled"
+    } > "$SERVICES"
+}
+
+# Strip common option styles and return only positional arguments.
+positional() {
+    local -a out=()
+    while (($#)); do
+        case "$1" in
+            --) shift; out+=("$@"); break ;;
+            -*) shift ;;
+            *) out+=("$1"); shift ;;
+        esac
+    done
+    ((${#out[@]})) && printf '%s\n' "${out[@]}"
+}
+
+pkg_names() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            -*) ;;
+            *.deb) basename "$a" .deb ;;
+            *) printf '%s\n' "$a" ;;
+        esac
+    done
+}
+
+# ------------------------------------------------------------------------------
+# sudo / su / service
+# ------------------------------------------------------------------------------
+if [[ "$CMD" == "sudo" ]]; then
+    while (($#)); do
+        case "$1" in
+            -u|-g|-p|-C|-h|-r|-t|-U) shift 2 ;;
+            -E|-H|-n|-S|-k|-K|-b|-e|-i|-s) shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    exec "$@"
+fi
+
+if [[ "$CMD" == "su" ]]; then
+    while (($#)); do
+        case "$1" in
+            -c) shift; exec /bin/bash -c "$1" ;;
+            -s|-l) shift 2 ;;
+            -*) shift ;;
+            *) shift ;;
+        esac
+    done
+    exec /bin/bash
+fi
+
+if [[ "$CMD" == "service" ]]; then
+    unit="${1:-}"; action="${2:-status}"
+    exec systemctl "$action" "$unit"
+fi
+
+# ------------------------------------------------------------------------------
+# systemctl / loginctl / hostnamectl / timedatectl
+# ------------------------------------------------------------------------------
+if [[ "$CMD" == "systemctl" ]]; then
+    action="" unit="" now=false
+    local_args=("$@")
+    for a in "${local_args[@]}"; do
+        case "$a" in
+            --version) echo "systemd 257 (257.7-1)"; exit 0 ;;
+            --now) now=true ;;
+            -*) ;;
+            *)
+                if [[ -z "$action" ]]; then action="$a"; else unit="$a"; fi
+                ;;
+        esac
+    done
+    case "$action" in
+        is-active)
+            [[ "$(service_state "$unit" 2)" == "true" ]] && { echo "active"; exit 0; }
+            echo "inactive"; exit 3 ;;
+        is-enabled)
+            [[ "$(service_state "$unit" 3)" == "true" ]] && { echo "enabled"; exit 0; }
+            echo "disabled"; exit 1 ;;
+        is-failed)
+            echo "inactive"; exit 1 ;;
+        start|restart|reload|try-restart|reload-or-restart)
+            service_set "$unit" true "$( [[ "$(service_state "$unit" 3)" == true ]] && echo true || echo false )"
+            exit 0 ;;
+        enable)
+            service_set "$unit" "$( [[ "$now" == true || "$(service_state "$unit" 2)" == true ]] && echo true || echo false )" true
+            exit 0 ;;
+        disable)
+            service_set "$unit" "$( [[ "$(service_state "$unit" 2)" == true ]] && echo true || echo false )" false
+            exit 0 ;;
+        stop)
+            service_set "$unit" false "$( [[ "$(service_state "$unit" 3)" == true ]] && echo true || echo false )"
+            exit 0 ;;
+        mask|unmask|daemon-reload|daemon-reexec|preset|link|reenable|reset-failed)
+            exit 0 ;;
+        status)
+            if [[ "$(service_state "$unit" 2)" == "true" ]]; then
+                echo "● ${unit}.service - ${unit}"
+                echo "     Active: active (running)"
+                exit 0
+            fi
+            echo "● ${unit}.service - ${unit}"
+            echo "     Active: inactive (dead)"
+            exit 3 ;;
+        show)
+            if [[ "$(service_state "$unit" 2)" == "true" ]]; then
+                echo "ActiveState=active"; echo "SubState=running"
+            else
+                echo "ActiveState=inactive"; echo "SubState=dead"
+            fi
+            exit 0 ;;
+        cat)
+            printf '[Unit]\nDescription=%s\n[Service]\nExecStart=/bin/true\n' "$unit"
+            exit 0 ;;
+        list-unit-files|list-units|list-timers)
+            echo "UNIT FILE                 STATE"
+            echo "ssh.service               enabled"
+            exit 0 ;;
+        *)
+            exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "loginctl" ]]; then
+    exit 0
+fi
+
+if [[ "$CMD" == "hostnamectl" ]]; then
+    case "${1:-}" in
+        set-hostname|set-chassis|set-icon-name|set-deployment) exit 0 ;;
+        status|"") echo " Static hostname: fluxcore-sandbox"; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "timedatectl" ]]; then
+    case "${1:-}" in
+        set-timezone|set-time|set-local-rtc|set-ntp) exit 0 ;;
+        status|"") echo "               Local time: $(date)"; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+# ------------------------------------------------------------------------------
+# Package managers
+# ------------------------------------------------------------------------------
+if [[ "$CMD" == "apt-get" || "$CMD" == "apt" ]]; then
+    if [[ "${SANDBOX_REAL_APT:-0}" == "1" ]]; then
+        exec "/usr/bin/${CMD}" "$@"
+    fi
+    case "${1:-}" in
+        --version|-v) echo "${CMD} 2.9.0 (amd64)"; exit 0 ;;
+        update|upgrade|dist-upgrade|full-upgrade|makecache|clean|autoclean|check|autoremove)
+            echo "Reading package lists... Done"
+            exit 0 ;;
+        install|reinstall)
+            while IFS= read -r p; do add_line "$PACKAGES" "$p"; done < <(pkg_names "$@")
+            echo "Reading package lists... Done"
+            echo "Building dependency tree... Done"
+            echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
+            exit 0 ;;
+        remove|purge)
+            while IFS= read -r p; do del_line "$PACKAGES" "$p"; done < <(pkg_names "$@")
+            echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "dnf" || "$CMD" == "yum" ]]; then
+    case "${1:-}" in
+        --version) echo "${CMD} 4.21.0"; exit 0 ;;
+        install|reinstall)
+            while IFS= read -r p; do add_line "$PACKAGES" "$p"; done < <(pkg_names "$@")
+            exit 0 ;;
+        remove|erase)
+            while IFS= read -r p; do del_line "$PACKAGES" "$p"; done < <(pkg_names "$@")
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "pacman" ]]; then
+    case "${1:-}" in
+        -Q) line_has "$PACKAGES" "${2:-}" && exit 0 || exit 1 ;;
+        -S) while IFS= read -r p; do add_line "$PACKAGES" "$p"; done < <(pkg_names "$@"); exit 0 ;;
+        -R*) while IFS= read -r p; do del_line "$PACKAGES" "$p"; done < <(pkg_names "$@"); exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "zypper" ]]; then
+    case "${1:-}" in
+        install) while IFS= read -r p; do add_line "$PACKAGES" "$p"; done < <(pkg_names "$@"); exit 0 ;;
+        remove) while IFS= read -r p; do del_line "$PACKAGES" "$p"; done < <(pkg_names "$@"); exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "dpkg" ]]; then
+    if [[ "${SANDBOX_REAL_APT:-0}" == "1" ]]; then
+        exec /usr/bin/dpkg "$@"
+    fi
+    case "${1:-}" in
+        --version) echo "Debian 'dpkg' package management program version 1.22.0"; exit 0 ;;
+        --print-architecture) echo "amd64"; exit 0 ;;
+        -l|--list)
+            pkg="${2:-}"
+            if [[ -z "$pkg" ]]; then
+                echo "Desired=Unknown/Install/Remove/Purge/Hold"
+                exit 0
+            fi
+            if line_has "$PACKAGES" "$pkg"; then
+                printf 'ii  %-30s 1.0  amd64  mock package\n' "$pkg"; exit 0
+            fi
+            echo "dpkg-query: no packages found matching $pkg"; exit 1 ;;
+        -s|--status)
+            pkg="${2:-}"
+            if line_has "$PACKAGES" "$pkg"; then
+                echo "Package: $pkg"; echo "Status: install ok installed"; exit 0
+            fi
+            echo "dpkg-query: package '$pkg' is not installed"; exit 1 ;;
+        -i|--install)
+            while IFS= read -r p; do add_line "$PACKAGES" "$p"; done < <(pkg_names "$@")
+            exit 0 ;;
+        -r|--remove|-P|--purge)
+            while IFS= read -r p; do del_line "$PACKAGES" "$p"; done < <(pkg_names "$@")
+            exit 0 ;;
+        --configure|-a|--set-selections|--update-avail|--merge-avail)
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "dpkg-query" ]]; then
+    if [[ "${SANDBOX_REAL_APT:-0}" == "1" ]]; then
+        exec /usr/bin/dpkg-query "$@"
+    fi
+    pkg="${*: -1}"
+    status="unknown ok not-installed"
+    line_has "$PACKAGES" "$pkg" && status="install ok installed"
+    case "$*" in
+        *'${Status}'*|*'${db:Status-Abbrev}'*) echo "$status" ;;
+        *'-W'*|*'--show'*)
+            if line_has "$PACKAGES" "$pkg"; then echo "$pkg\t1.0"; fi ;;
+        *'-l'*) line_has "$PACKAGES" "$pkg" && printf 'ii  %s 1.0 amd64\n' "$pkg" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "add-apt-repository" || "$CMD" == "apt-key" || "$CMD" == "apt-mark" ]]; then
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# Docker / Compose
+# ------------------------------------------------------------------------------
+docker_ps() {
+    local all=0 filter="" format=""
+    local -a args=("$@")
+    local i=0
+    while ((i < ${#args[@]})); do
+        case "${args[$i]}" in
+            -a|--all) all=1; ((i++)) ;;
+            --filter) filter="${args[$((i+1))]:-}"; filter="${filter#name=}"; ((i+=2)) ;;
+            --filter=*) filter="${args[$i]#--filter=}"; filter="${filter#name=}"; ((i++)) ;;
+            --format) format="${args[$((i+1))]:-}"; ((i+=2)) ;;
+            --format=*) format="${args[$i]#--format=}"; ((i++)) ;;
+            -q|--quiet) format="{{.ID}}"; ((i++)) ;;
+            *) ((i++)) ;;
+        esac
+    done
+    [[ -f "$CONTAINERS" ]] || return 0
+    while IFS='|' read -r name running image; do
+        [[ -z "$name" ]] && continue
+        [[ -n "$filter" && "$name" != *"$filter"* ]] && continue
+        [[ $all -eq 0 && "$running" != "true" ]] && continue
+        case "$format" in
+            *'{{.ID}}'*) echo "id-${name}" ;;
+            *'{{.Image}}'*) echo "$image" ;;
+            *'{{.Status}}'*) echo "Up 1 minute" ;;
+            *) echo "$name" ;;
+        esac
+    done < "$CONTAINERS"
+}
+
+docker_inspect() {
+    local format="" target="" net_name=""
+    local -a targets=()
+    while (($#)); do
+        case "$1" in
+            --format=*) format="${1#--format=}"; shift ;;
+            --format|-f) format="${2:-}"; shift 2 ;;
+            -*) shift ;;
+            *) targets+=("$1"); shift ;;
+        esac
+    done
+    target="${targets[0]:-}"
+    if [[ -n "$format" ]]; then
+        case "$format" in
+            *'{{range .Containers}}'*)
+                if [[ -f "$NETWORKS" ]] && grep -q "^${target}|" "$NETWORKS"; then
+                    while IFS='|' read -r n s id; do
+                        [[ "$n" == "$target" ]] || continue
+                        while IFS='|' read -r cname crun cimage; do
+                            [[ -n "$cname" ]] && echo "$cname"
+                        done < "$CONTAINERS"
+                    done < "$NETWORKS"
+                fi
+                ;;
+            *'{{.State.Health.Status}}'*)
+                if container_is_running "$target"; then echo "healthy"; else echo ""; fi ;;
+            *'{{.State.Running}}'*)
+                container_is_running "$target" && echo "true" || echo "false" ;;
+            *'{{.State.Status}}'*)
+                container_is_running "$target" && echo "running" || echo "exited" ;;
+            *'{{.Config.Image}}'*)
+                container_row "$target" | cut -d'|' -f3 ;;
+            *'{{.Name}}'*) echo "/${target}" ;;
+            *'{{.ID}}'*) echo "id-${target}" ;;
+            *'{{json .State.Health}}'*) echo '{"Status":"healthy"}' ;;
+            *) echo "$target" ;;
+        esac
+        exit 0
+    fi
+
+    if [[ -f "$NETWORKS" ]] && grep -q "^${target}|" "$NETWORKS"; then
+        local subnet id
+        subnet=$(awk -F'|' -v n="$target" '$1==n {print $2}' "$NETWORKS")
+        id=$(awk -F'|' -v n="$target" '$1==n {print $3}' "$NETWORKS")
+        printf '[{"Name":"%s","Id":"%s","IPAM":{"Config":[{"Subnet":"%s"}]}}]\n' "$target" "$id" "$subnet"
+        exit 0
+    fi
+    local image
+    image=$(container_row "$target" | cut -d'|' -f3)
+    [[ -z "$image" ]] && image="mock/image"
+    printf '[{"Id":"id-%s","Name":"/%s","State":{"Status":"running","Running":true,"Health":{"Status":"healthy"}},"Config":{"Image":"%s"},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.18.0.2"}}}}]\n' \
+        "$target" "$target" "$image"
+}
+
+docker_compose() {
+    local file="" project="" sub="" i=1
+    local -a args=("$@")
+    while ((i < ${#args[@]})); do
+        case "${args[$i]}" in
+            -f|--file) file="${args[$((i+1))]:-}"; ((i+=2)) ;;
+            -p|--project-name) project="${args[$((i+1))]:-}"; ((i+=2)) ;;
+            --env-file|--project-directory|--profile) ((i+=2)) ;;
+            -*) ((i++)) ;;
+            *) sub="${args[$i]}"; ((i++)); break ;;
+        esac
+    done
+    [[ -n "$sub" ]] || sub="${args[0]:-version}"
+    [[ -z "$file" && -f docker-compose.yml ]] && file="docker-compose.yml"
+
+    compose_services() {
+        local f=$1
+        [[ -f "$f" ]] || return 0
+        awk '
+            /^services:/ { in_s=1; next }
+            in_s && /^[^[:space:]]/ { in_s=0 }
+            in_s && /^  [A-Za-z0-9_.-]+:/ {
+                name=$1; sub(/:$/, "", name); svc=name; cname=""
+            }
+            in_s && /container_name:/ {
+                c=$2; gsub(/["'\'']/, "", c); cname=c
+            }
+            in_s && /image:/ && svc != "" {
+                img=$2; gsub(/["'\'']/, "", img)
+                print (cname != "" ? cname : svc) "|" img
+                svc=""; cname=""
+            }
+        ' "$f"
+    }
+
+    case "$sub" in
+        version) echo "Docker Compose version v2.29.7"; exit 0 ;;
+        up|create|start)
+            local svc img
+            while IFS='|' read -r svc img; do
+                [[ -z "$svc" ]] && continue
+                container_set_running "$svc" true "${img:-mock/image}"
+            done < <(compose_services "$file")
+            echo "Container(s) started"
+            exit 0 ;;
+        down|stop|rm)
+            local svc img
+            while IFS='|' read -r svc img; do
+                [[ -z "$svc" ]] && continue
+                if [[ "$sub" == "rm" ]]; then container_remove "$svc"; else container_set_running "$svc" false "${img:-mock/image}"; fi
+            done < <(compose_services "$file")
+            exit 0 ;;
+        ps)
+            docker_ps -a ;;
+        config|pull|build|restart|logs|exec|run|images|top|port|cp)
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+}
+
+if [[ "$CMD" == "docker-compose" ]]; then
+    docker_compose "$@"
+    exit $?
+fi
+
+if [[ "$CMD" == "docker" ]]; then
+    sub="${1:-}"
+    shift || true
+    case "$sub" in
+        info|version)
+            echo "Client: Docker Engine - Community"
+            echo " Version:           27.5.0"
+            echo "Server:"
+            echo " Engine:"
+            echo "  Version:          27.5.0"
+            echo "  Operating System: Debian GNU/Linux 13 (trixie)" ;;
+        --version|-v) echo "Docker version 27.5.0, build mock" ;;
+        ps) docker_ps "$@" ;;
+        inspect)
+            if [[ "${1:-}" == "container" ]]; then shift; fi
+            docker_inspect "$@" ;;
+        network)
+            nsub="${1:-}"; shift || true
+            case "$nsub" in
+                ls|list)
+                    if [[ -f "$NETWORKS" ]]; then
+                        case "$*" in
+                            *'{{.ID}}'*|*-q*) cut -d'|' -f3 "$NETWORKS" ;;
+                            *'{{.Name}}'*) cut -d'|' -f1 "$NETWORKS" ;;
+                            *) cut -d'|' -f1 "$NETWORKS" ;;
+                        esac
+                    fi ;;
+                create)
+                    name=""; subnet="172.18.0.0/16"; gateway="172.18.0.1"
+                    while (($#)); do
+                        case "$1" in
+                            --subnet|-o) subnet="${2:-$subnet}"; shift 2 ;;
+                            --gateway) gateway="${2:-$gateway}"; shift 2 ;;
+                            --driver|-d|--label|--ip-range|--opt) shift 2 ;;
+                            -*) shift ;;
+                            *) name="$1"; shift ;;
+                        esac
+                    done
+                    [[ -n "$name" ]] && add_line "$NETWORKS" "${name}|${subnet}|net-${name}"
+                    echo "net-${name}" ;;
+                inspect)
+                    if [[ "${1:-}" == "--format" || "${1:-}" == "-f" ]]; then
+                        fmt="$2"; shift 2
+                        for n in "$@"; do
+                            if [[ "$fmt" == *'{{range .Containers}}'* ]]; then
+                                while IFS='|' read -r cname crun cimage; do
+                                    [[ -n "$cname" ]] && echo "$cname"
+                                done < "$CONTAINERS"
+                            else
+                                echo "$n"
+                            fi
+                        done
+                    else
+                        for n in "$@"; do
+                            if grep -q "^${n}|" "$NETWORKS" 2>/dev/null; then
+                                docker_inspect "$n"
+                            else
+                                echo "[]"
+                            fi
+                        done
+                    fi ;;
+                connect|disconnect|rm|prune) exit 0 ;;
+                exists)
+                    grep -q "^${1:-}|" "$NETWORKS" 2>/dev/null ;;
+                *) exit 0 ;;
+            esac
+            ;;
+        compose)
+            docker_compose "$@" ;;
+        run|create)
+            name=""; image="mock/image"; detach=false
+            while (($#)); do
+                case "$1" in
+                    --name) name="${2:-}"; shift 2 ;;
+                    --name=*) name="${1#--name=}"; shift ;;
+                    -d|--detach) detach=true; shift ;;
+                    -e|--env|-v|--volume|-p|--publish|--network|--restart|-u|--user|-w|--workdir|--label|--health-cmd|--health-interval|--health-retries|--health-timeout|--health-start-period|--entrypoint|--hostname|--add-host|--dns|--cap-add|--cap-drop|--device|--memory|--cpus|--log-driver) shift 2 ;;
+                    -*) shift ;;
+                    *) image="$1"; shift; break ;;
+                esac
+            done
+            [[ -z "$name" ]] && name="mock-$(( $(wc -l < "$CONTAINERS" 2>/dev/null || echo 0) + 1 ))"
+            container_set_running "$name" "$([[ "$sub" == "run" ]] && echo true || echo false)" "$image"
+            add_line "$IMAGES" "$image"
+            echo "mock-container-${name}" ;;
+        pull)
+            image="${*: -1}"
+            add_line "$IMAGES" "$image"
+            echo "Using default tag: latest"
+            echo "Status: Downloaded newer image for $image" ;;
+        start|restart)
+            container_set_running "${1:-}" true "$(container_row "${1:-}" | cut -d'|' -f3)"
+            echo "${1:-}" ;;
+        stop)
+            container_set_running "${1:-}" false "$(container_row "${1:-}" | cut -d'|' -f3)"
+            echo "${1:-}" ;;
+        rm)
+            for a in "$@"; do
+                case "$a" in -*) ;; *) container_remove "$a" ;; esac
+            done ;;
+        kill) container_set_running "${1:-}" false "$(container_row "${1:-}" | cut -d'|' -f3)" ;;
+        exec)
+            while (($#)); do
+                case "$1" in
+                    -e|--env|-u|--user|-w|--workdir|--env-file) shift 2 ;;
+                    -*) shift ;;
+                    *) break ;;
+                esac
+            done
+            cname="${1:-}"; shift || true
+            cmdline="${*,,}"
+            case "$cmdline" in
+                *redis-cli*ping*|*redis-cli*incr*) echo "PONG" ;;
+                *mysqladmin*ping*) echo "mysqld is alive" ;;
+                *psql*) echo " ?column? "; echo "----------"; echo "        1" ;;
+                *ollama*list*) echo "NAME ID SIZE MODIFIED" ;;
+                *pg_isready*) echo "accepting connections" ;;
+                *) exit 0 ;;
+            esac
+            exit 0 ;;
+        cp)
+            src="${1:-}"; dest="${2:-}"
+            if [[ "$src" == *:* ]]; then
+                # Simulate copying a container path into the host.
+                mkdir -p "$dest"
+                printf 'mock dump data\n' > "${dest}/dump.archive"
+            elif [[ -n "$src" && -n "$dest" ]]; then
+                cp -r "$src" "$dest" 2>/dev/null || true
+            fi
+            exit 0 ;;
+        logs) echo "mock container logs"; exit 0 ;;
+        images)
+            if [[ -f "$IMAGES" ]]; then cat "$IMAGES"; fi ;;
+        volume|system|builder|context|container|image|network\ ls)
+            exit 0 ;;
+        tag|push|login|logout|search|save|load|export|import|commit|build)
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# Network / firewall / SSL
+# ------------------------------------------------------------------------------
+if [[ "$CMD" == "curl" ]]; then
+    # Real-apt mode must fetch real keys/repositories.
+    [[ "${SANDBOX_REAL_APT:-0}" == "1" ]] && exec /usr/bin/curl "$@"
+    output="" url="" version=false head=false
+    while (($#)); do
+        case "$1" in
+            --version|-V) version=true; shift ;;
+            -o|--output) output="${2:-}"; shift 2 ;;
+            --output=*) output="${1#--output=}"; shift ;;
+            -O|--remote-name) output="remote"; shift ;;
+            -I|--head) head=true; shift ;;
+            -X|--request|-H|--header|-d|--data|--data-binary|--data-raw|--form|-u|--user|-w|--write-out|--max-time|--connect-timeout|--retry|--retry-delay|--retry-max-time|--cacert|--cert|--key)
+                shift 2 ;;
+            -*) shift ;;
+            *) url="$1"; shift ;;
+        esac
+    done
+    if $version; then echo "curl 8.11.1 (x86_64-pc-linux-gnu)"; exit 0; fi
+    if $head; then echo "HTTP/2 200"; exit 0; fi
+
+    payload="mock-curl-output"
+    case "$url" in
+        *localhost*|*127.0.0.1*|*\[::1\]*) payload="OK" ;;
+        *deb.nodesource.com/setup_*) payload=$'#!/bin/bash\nexit 0\n' ;;
+        *get.docker.com*|*ollama.com/install.sh*|*sh.rustup.rs*) payload=$'#!/bin/sh\nexit 0\n' ;;
+        *github.com*/*.sh|*raw.githubusercontent.com*/*.sh) payload=$'#!/bin/bash\nexit 0\n' ;;
+        *gpg*|*key*|*.asc) payload="FAKE-GPG-KEY" ;;
+        *.json*) payload="{}" ;;
+        *.yml*|*.yaml*) payload=$'services:\n  mock:\n    image: mock/image\n' ;;
+    esac
+
+    if [[ -n "$output" ]]; then
+        if [[ "$output" == "remote" ]]; then
+            output="$(basename "$url")"
+        fi
+        printf '%s\n' "$payload" > "$output"
+    else
+        printf '%s\n' "$payload"
+    fi
+    exit 0
+fi
+
+if [[ "$CMD" == "wget" ]]; then
+    # Real-apt mode must fetch real keys/repositories.
+    [[ "${SANDBOX_REAL_APT:-0}" == "1" ]] && exec /usr/bin/wget "$@"
+    output="" url="" spider=false version=false
+    while (($#)); do
+        case "$1" in
+            --version|-V) version=true; shift ;;
+            -O|--output-document) output="${2:-}"; shift 2 ;;
+            --output-document=*) output="${1#--output-document=}"; shift ;;
+            --spider) spider=true; shift ;;
+            -P|--directory-prefix) shift 2 ;;
+            -q|--quiet|-c|--continue|--no-check-certificate|--timeout|--tries|-t|--retry-connrefused|-S)
+                shift ;;
+            -*) shift ;;
+            *) url="$1"; shift ;;
+        esac
+    done
+    if $version; then echo "GNU Wget 1.25.0 built on linux-gnu."; exit 0; fi
+    if $spider; then exit 0; fi
+    payload="mock-wget-output"
+    case "$url" in
+        *gpg*|*key*|*.asc) payload="FAKE-GPG-KEY" ;;
+        *.json*) payload="{}" ;;
+        *.yml*|*.yaml*) payload=$'services:\n  mock:\n    image: mock/image\n' ;;
+    esac
+    if [[ -n "$output" && "$output" != "-" ]]; then
+        printf '%s\n' "$payload" > "$output"
+    else
+        printf '%s\n' "$payload"
+    fi
+    exit 0
+fi
+
+if [[ "$CMD" == "gpg" ]]; then
+    # Real-apt mode needs real key dearmoring/verification.
+    [[ "${SANDBOX_REAL_APT:-0}" == "1" ]] && exec /usr/bin/gpg "$@"
+    # Symmetric encryption/decryption: copy stdin to the output file so the
+    # backup scripts exercise their real code path without a passphrase prompt.
+    case " $* " in
+        *" --symmetric "*|*" -c "*)
+            out=""
+            while (($#)); do
+                case "$1" in
+                    -o|--output) out="${2:-}"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            if [[ -n "$out" ]]; then cat > "$out"; else cat >/dev/null; fi
+            exit 0 ;;
+        *" --decrypt "*|*" -d "*)
+            cat
+            exit 0 ;;
+    esac
+    for a in "$@"; do
+        case "$a" in
+            --dearmor)
+                out=""
+                while (($#)); do
+                    case "$1" in
+                        -o|--output) out="${2:-}"; shift 2 ;;
+                        -o*) out="${1#-o}"; shift ;;
+                        *) shift ;;
+                    esac
+                done
+                if [[ -n "$out" ]]; then printf 'FAKE KEYRING\n' > "$out"; else cat >/dev/null; fi
+                exit 0 ;;
+            --import|--recv-keys|--keyserver|--verify|--check-sigs)
+                cat >/dev/null 2>&1 || true; exit 0 ;;
+            --version) echo "gpg (GnuPG) 2.4.7"; exit 0 ;;
+            --list-keys) echo "pub   rsa4096 2024-01-01 [SC]"; exit 0 ;;
+        esac
+    done
+    exec /usr/bin/gpg "$@"
+fi
+
+if [[ "$CMD" == "openssl" ]]; then
+    case "${1:-}" in
+        s_client)
+            echo "CONNECTED(00000003)"
+            echo "Verify return code: 0 (ok)"
+            exit 0 ;;
+        dhparam)
+            echo "-----BEGIN DH PARAMETERS-----"
+            echo "MIIBCAKCAQEA"
+            echo "-----END DH PARAMETERS-----"
+            exit 0 ;;
+        *) exec /usr/bin/openssl "$@" ;;
+    esac
+fi
+
+if [[ "$CMD" == "nginx" ]]; then
+    case "${1:-}" in
+        -t|-T) echo "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok"; echo "nginx: configuration file /etc/nginx/nginx.conf test is successful"; exit 0 ;;
+        -s) exit 0 ;;
+        -v) echo "nginx version: nginx/1.26.2"; exit 0 ;;
+        -V) echo "nginx version: nginx/1.26.2"; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "certbot" ]]; then
+    case "${1:-}" in
+        --version) echo "certbot 3.0.1"; exit 0 ;;
+        certonly|run|renew|certificates|delete|revoke|register|unregister)
+            domain=""
+            while (($#)); do
+                case "$1" in
+                    -d|--domains|--domain) domain="${2:-}"; shift 2 ;;
+                    --domains=*|--domain=*) domain="${1#*=}"; shift ;;
+                    *) shift ;;
+                esac
+            done
+            if [[ -n "$domain" && "$1" != "certificates" ]]; then
+                for d in ${domain//,/ }; do
+                    mkdir -p "/etc/letsencrypt/live/$d"
+                    printf 'FAKE CERT for %s\n' "$d" > "/etc/letsencrypt/live/$d/fullchain.pem"
+                    printf 'FAKE KEY\n' > "/etc/letsencrypt/live/$d/privkey.pem"
+                    printf 'FAKE CHAIN\n' > "/etc/letsencrypt/live/$d/chain.pem"
+                    printf 'FAKE CERT\n' > "/etc/letsencrypt/live/$d/cert.pem"
+                    echo "Certificate saved at /etc/letsencrypt/live/$d/fullchain.pem"
+                done
+            fi
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "ufw" ]]; then
+    action="${1:-status}"
+    [[ "$action" == "--force" ]] && action="${2:-enable}"
+    case "$action" in
+        enable) add_line "$UFW_STATE" enabled; echo "Firewall is active and enabled on system startup"; exit 0 ;;
+        disable) del_line "$UFW_STATE" enabled; echo "Firewall stopped and disabled on system startup"; exit 0 ;;
+        reset) del_line "$UFW_STATE" enabled; exit 0 ;;
+        status)
+            if line_has "$UFW_STATE" enabled; then echo "Status: active"; else echo "Status: inactive"; fi
+            exit 0 ;;
+        allow|deny|limit|delete|default|reload|logging|app)
+            exit 0 ;;
+        --version) echo "ufw 0.36.2"; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "firewall-cmd" ]]; then
+    case "$*" in
+        *--state*) echo "running"; exit 0 ;;
+        *--list-all*) echo "public (active)"; echo "  services: ssh dhcpv6-client"; exit 0 ;;
+        *--version*) echo "firewalld 2.3.0"; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "fail2ban-client" ]]; then
+    case "$*" in
+        *--version*) echo "Fail2Ban v1.1.0"; exit 0 ;;
+        *status*)
+            echo "Status"
+            echo "|- Number of jail:\t1"
+            echo '`- Jail list: sshd'
+            exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "redis-cli" ]]; then
+    case "$*" in
+        *--version*) echo "redis-cli 7.2.7"; exit 0 ;;
+        *ping*) echo "PONG" ;;
+        *info*) printf '# Server\r\nredis_version:7.2.7\r\nconnected_clients:1\r\n' ;;
+        *set*|*config*set*|*flushall*|*shutdown*) echo "OK" ;;
+        *get*) echo "" ;;
+        *dbsize*) echo "0" ;;
+        *role*) echo "master" ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "psql" ]]; then
+    case "$*" in
+        *--version*) echo "psql (PostgreSQL) 17.2"; exit 0 ;;
+        *'SELECT 1'*|*'select 1'*) printf ' ?column? \n----------\n        1\n(1 row)\n' ;;
+        *'SELECT version'*|*'select version'*) printf 'PostgreSQL 17.2 on x86_64-pc-linux-gnu\n' ;;
+        *) echo "OK" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "pg_isready" ]]; then
+    echo "localhost:5432 - accepting connections"; exit 0
+fi
+
+if [[ "$CMD" == "mysql" || "$CMD" == "mysqladmin" ]]; then
+    case "$*" in
+        *--version*) echo "${CMD}  Ver 11.4.4"; exit 0 ;;
+        *ping*) echo "mysqld is alive" ;;
+        *status*) echo "Uptime: 1  Threads: 1  Questions: 1" ;;
+        *) echo "OK" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "mongosh" || "$CMD" == "mongo" ]]; then
+    case "$*" in
+        *--version*) echo "MongoDB shell version v7.0.0"; exit 0 ;;
+        *eval*|*--eval*) echo "1" ;;
+        *) echo "MongoDB shell version v7.0.0" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "node" ]]; then
+    case "$*" in
+        --version|-v) echo "v24.11.0" ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "npm" ]]; then
+    case "$*" in
+        --version|-v) echo "11.6.0" ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "ollama" ]]; then
+    case "${1:-}" in
+        --version) echo "ollama version is 0.5.4" ;;
+        list) echo "NAME\tID\tSIZE\tMODIFIED" ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "prometheus" || "$CMD" == "promtool" ]]; then
+    echo "${CMD}, version 2.53.0 (branch: HEAD, revision: mock)"
+    exit 0
+fi
+
+if [[ "$CMD" == "redis-server" ]]; then
+    echo "Redis server v=7.2.5 sha=00000000:0 malloc=libc bits=64 build=mock"
+    exit 0
+fi
+
+if [[ "$CMD" == "htpasswd" ]]; then
+    # Support the forms used by tools/setup-dashboard.sh.
+    case "${1:-}" in
+        -cb|-bc)
+            printf '%s:%s\n' "${3:-admin}" "sandbox-hash" > "${2:-/dev/null}" ;;
+        -b)
+            printf '%s:%s\n' "${3:-admin}" "sandbox-hash" >> "${2:-/dev/null}" ;;
+        *)
+            file="${1:-/dev/null}"; shift || true
+            [[ "${file}" == -* ]] && { file="${1:-/dev/null}"; shift || true; }
+            printf '%s:%s\n' "${1:-admin}" "sandbox-hash" >> "$file" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "vault" ]]; then
+    case "${1:-}" in
+        --version|version) echo "Vault v1.18.0" ;;
+        status) echo "Key             Value"; echo "---             -----"; echo "Seal Type       shamir"; echo "Sealed          false" ;;
+        *) echo "Vault v1.18.0" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "wg" ]]; then
+    case "${1:-}" in
+        genkey) head -c 32 /dev/urandom | base64 ;;
+        pubkey) cat >/dev/null; head -c 32 /dev/urandom | base64 ;;
+        show) echo "interface: wg0"; echo "  listening port: 51820" ;;
+        --version) echo "wireguard-tools v1.0.20210914" ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "wg-quick" ]]; then
+    action="${1:-}"; iface="${2:-wg0}"
+    case "$action" in
+        up)   service_set "wg-quick@${iface}" true true ;;
+        down) service_set "wg-quick@${iface}" false true ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "auditctl" ]]; then
+    case "$*" in
+        *'-l'*) echo "-w /etc/passwd -p wa -k identity" ;;
+        *'-s'*) echo "enabled 1"; echo "failure 1" ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "ausearch" || "$CMD" == "aureport" ]]; then
+    echo "no matches"; exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# Ports / processes / kernel
+# ------------------------------------------------------------------------------
+if [[ "$CMD" == "ss" ]]; then
+    echo "Netid State  Local Address:Port  Peer Address:Port"
+    exit 0
+fi
+
+if [[ "$CMD" == "netstat" ]]; then
+    echo "Active Internet connections (only servers)"
+    echo "Proto Recv-Q Send-Q Local Address           Foreign Address         State"
+    exit 0
+fi
+
+if [[ "$CMD" == "lsof" ]]; then
+    exit 1
+fi
+
+if [[ "$CMD" == "iptables" || "$CMD" == "ip6tables" ]]; then
+    case " $* " in
+        *' -C '*) exit 1 ;;
+        *' --version '*) echo "iptables v1.8.11"; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "sysctl" ]]; then
+    case " $* " in
+        *' -w '*|*' --system '*|*' -p '*|*' --load '*|*' -q '*) exit 0 ;;
+        *) exec /usr/sbin/sysctl "$@" ;;
+    esac
+fi
+
+if [[ "$CMD" == "modprobe" ]]; then
+    exit 0
+fi
+
+if [[ "$CMD" == "mount" || "$CMD" == "umount" || "$CMD" == "swapon" || "$CMD" == "swapoff" ]]; then
+    exit 0
+fi
+
+if [[ "$CMD" == "ip" ]]; then
+    case " $* " in
+        *' add '*|*' del '*|*' delete '*|*' set '*|*' flush '*|*' change '*|*' replace '*|*' rule '*|*' netns '*)
+            exit 0 ;;
+        *) exec /usr/sbin/ip "$@" ;;
+    esac
+fi
+
+if [[ "$CMD" == "hostname" ]]; then
+    case "${1:-}" in
+        ""|-I|-i|-f|-s|-d|--fqdn) exec /bin/hostname "$@" ;;
+        *) exit 0 ;;
+    esac
+fi
+
+if [[ "$CMD" == "journalctl" ]]; then
+    case "$*" in
+        *--disk-usage*) echo "Archived and active journals take up 1.0M in the file system." ;;
+        *) echo "-- Logs begin at $(date) --"; echo "mock journal entry" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "crontab" ]]; then
+    case "${1:-}" in
+        -l) cat "$CRON_STATE" 2>/dev/null || true ;;
+        -r) rm -f "$CRON_STATE" ;;
+        -e) exit 0 ;;
+        -u) shift; exec crontab "$@" ;;
+        -) cat > "$CRON_STATE" ;;
+        *) [[ -f "${1:-}" ]] && cp "$1" "$CRON_STATE" ;;
+    esac
+    exit 0
+fi
+
+if [[ "$CMD" == "qrencode" ]]; then
+    out=""
+    while (($#)); do
+        case "$1" in
+            -o) out="${2:-}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [[ -n "$out" ]]; then printf 'PNG' > "$out"; else cat >/dev/null; fi
+    exit 0
+fi
+
+if [[ "$CMD" == "update-grub" || "$CMD" == "grub-install" || "$CMD" == "locale-gen" || \
+      "$CMD" == "update-alternatives" || "$CMD" == "debconf-set-selections" || \
+      "$CMD" == "dpkg-reconfigure" || "$CMD" == "ldconfig" || "$CMD" == "systemd-resolve" || \
+      "$CMD" == "resolvectl" || "$CMD" == "update-ca-certificates" || "$CMD" == "update-initramfs" ]]; then
+    exit 0
+fi
+
+if [[ "$CMD" == "ping" ]]; then
+    echo "PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data."; exit 0
+fi
+
+# Unknown command: execute the real binary if it exists, otherwise succeed.
+if [[ -x "/usr/bin/${CMD}" ]]; then exec "/usr/bin/${CMD}" "$@"; fi
+if [[ -x "/usr/sbin/${CMD}" ]]; then exec "/usr/sbin/${CMD}" "$@"; fi
+if [[ -x "/bin/${CMD}" ]]; then exec "/bin/${CMD}" "$@"; fi
+exit 0
