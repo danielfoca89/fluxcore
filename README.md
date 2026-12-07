@@ -229,3 +229,4 @@ MIT License — Copyright © 2026 Daniel Foca
 ## Author
 
 **Daniel Foca** ([@danielfoca89](https://github.com/danielfoca89))
+# fluxcore
